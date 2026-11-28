@@ -279,6 +279,27 @@ function publishedWinners(v){
 const samePicks=(a,b)=>JSON.stringify(Object.entries(a).sort())===JSON.stringify(Object.entries(b).sort());
 
 function setMessage(text,type=''){const el=$('message');if(!text){el.classList.add('hidden');return}el.classList.remove('hidden');el.className='msg'+(type?' '+type:'');el.textContent=text}
+const HISTORICAL_REPLAY_ID='20261128T141000+0900_target_replay';
+let historicalReplay=null;
+async function getDisplayIndex(){
+  const current=await getJson('data/index.json');
+  if(!historicalReplay){
+    try{
+      const historical=await getJson('replay/2026-11-28/run.json');
+      if(historical.run_mode==='REPLAY'&&historical.run_id===HISTORICAL_REPLAY_ID&&historical.view?.purchase_points===198)historicalReplay=historical;
+    }catch(e){/* Missing optional archive never blocks the regular view. */}
+  }
+  if(!historicalReplay)return current;
+  const r=historicalReplay;
+  const options=(current.runs||[]).filter(x=>x.run_id!==r.run_id);
+  const latest=options.find(x=>x.run_id===current.latest_run_id);
+  options.push({run_id:r.run_id,target_date:r.target_date,run_mode_label:r.run_mode_label,
+    preset_name:r.view.preset_name,purchase_points:r.view.purchase_points,purchase_amount:0,
+    surviving_points:r.view.surviving_points,status:r.view.status});
+  options.sort((a,b)=>String(b.target_date).localeCompare(String(a.target_date))||
+    Number(a.run_id===r.run_id)-Number(b.run_id===r.run_id));
+  return {...current,runs:options,latest_run_id:!latest||r.target_date>latest.target_date?r.run_id:current.latest_run_id};
+}
 async function getJson(path){const r=await fetch(`${path}?t=${Date.now()}`,{cache:'no-store'});if(!r.ok)throw new Error(`データを読み込めません (${r.status})`);return r.json()}
 
 function horseCard(leg,horse,decided){
@@ -324,7 +345,8 @@ function render(){
   const state=$('state');state.textContent=st.text;state.className='hud-status '+st.cls;state.dataset.status=view.status;
   $('alive').textContent=view.surviving_points;
   $('total').textContent=`/ ${view.purchase_points}点`;
-  $('purchaseAmount').textContent=`購入額 ${Number(view.purchase_amount||0).toLocaleString()}円`;
+  const isReplay=run.run_mode==='REPLAY';
+  $('purchaseAmount').textContent=isReplay?'事後再現 ・ 購入なし':`購入額 ${Number(view.purchase_amount||0).toLocaleString()}円`;
   const formations=run.formations||[];
   const aliveFormations=survivingFormations(formations,picks);
   $('formationAlive').textContent=`生存formation ${aliveFormations.length} / ${formations.length}件`;
@@ -380,7 +402,7 @@ function render(){
     ['プラン',view.preset_name||'-'],['条件',run.preset_description||'-'],
     ['BUILD',`${build.status==='BUILD_OK'?'完了・検証OK':(build.status||'-')}${build.verified_at?' '+String(build.verified_at).slice(11,19):''}`],
     ['予算',view.budget_yen?Number(view.budget_yen).toLocaleString()+'円':'-'],
-    ['購入点数',`${view.purchase_points}点`],['購入額',`${Number(view.purchase_amount||0).toLocaleString()}円`],
+    [isReplay?'再現点数':'購入点数',`${view.purchase_points}点`],[isReplay?'仮の購入額':'購入額',`${Number(view.purchase_amount||0).toLocaleString()}円`],
     ['formation',build.formation_count!=null?`${build.formation_count}件`:'-'],['生存',`${view.surviving_points}点`],
     ['生存formation',`${aliveFormations.length}件`],
     ['軸',view.anchor?`${view.anchor.venue}${view.anchor.rno}R ${view.anchor.umaban}番 ${view.anchor.bamei}`:'なし'],
@@ -392,7 +414,7 @@ function render(){
     f.legs.map((u,i)=>`<td class="leg">${u.map(Number).map(x=>picks[i+1]===x?`<b>${x}</b>`:x).join(',')}</td>`).join('')}<td class="num">${
     f.alive_points===Number(f.points)?esc(f.points):`${f.alive_points}/${esc(f.points)}`}</td></tr>`).join('')
     ||'<tr><td colspan="7">なし</td></tr>';
-  $('updated').textContent=`BUILD ${String(run.snapshot_at||'').slice(0,16).replace('T',' ')} ・ 閲覧専用${combos?' ・ 馬をタップで絞り込み（このブラウザ内のみ）':''}`;
+  $('updated').textContent=isReplay?('事後再現 ・ 14:10以前の単勝（'+(run.replay_odds_times||[]).join(' / ')+'） ・ 勝ち馬は未反映'):`BUILD ${String(run.snapshot_at||'').slice(0,16).replace('T',' ')} ・ 閲覧専用${combos?' ・ 馬をタップで絞り込み（このブラウザ内のみ）':''}`;
 }
 
 function update(){view=combos?computeView(base,combos,picks):base;render()}
@@ -418,7 +440,7 @@ function renderRuns(){
     $('picker').classList.add('hidden');expandedOthers={};setMessage('');loadRun().then(()=>window.scrollTo({top:0}));}));
 }
 async function loadRun(){
-  run=await getJson(`data/runs/${encodeURIComponent(runId)}.json`);base=run.view;
+  run=(historicalReplay&&runId===HISTORICAL_REPLAY_ID)?historicalReplay:await getJson(`data/runs/${encodeURIComponent(runId)}.json`);base=run.view;
   combos=expandFormations(run.formations,base.purchase_points);
   const official=publishedWinners(base);
   // A new run starts from the published winners; while the viewer has not tapped
@@ -430,7 +452,7 @@ async function loadRun(){
 }
 async function refresh(){
   try{
-    index=await getJson('data/index.json');
+    index=await getDisplayIndex();
     const known=(index.runs||[]).some(r=>r.run_id===runId);
     if(!known){
       if(runId)setMessage('指定の開催が見つからないため最新を表示しています','error');
@@ -443,7 +465,7 @@ async function refresh(){
 async function poll(){
   if(document.hidden||!index)return;
   try{
-    const latest=await getJson('data/index.json');
+    const latest=await getDisplayIndex();
     const newest=latest.latest_run_id;
     index=latest;
     // Top page (no run_id in the URL) follows the newest BUILD automatically.
